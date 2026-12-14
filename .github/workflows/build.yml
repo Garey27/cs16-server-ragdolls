@@ -25,10 +25,10 @@ jobs:
             hun1er/oracle-7-cxx-build-env-gnu:latest \
             bash -euo pipefail -c '
               echo "=== Toolchain info ==="
-              gcc --version | head -n 1
-              cmake --version | head -n 1
+              gcc --version | sed -n '1p'
+              cmake --version | sed -n '1p'
               ninja --version
-              ldd --version | head -n 1
+              ldd --version | sed -n '1p'
 
               echo "=== Configure & build 32-bit C++ targets (static libstdc++ & libgcc) ==="
               cmake -S . -B build-linux -G Ninja \
