@@ -1,0 +1,54 @@
+# Build outputs
+/build*/
+/out/
+/dist/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.ninja
+.ninja_*
+
+# Compiled artifacts
+*.o
+*.obj
+*.lo
+*.slo
+*.a
+*.la
+*.lai
+*.lib
+*.dll
+*.so
+*.so.*
+*.dylib
+*.exe
+*.out
+*.app
+*.exp
+*.pdb
+*.ilk
+*.ipdb
+*.iobj
+*.map
+*.tlog
+*.gch
+*.pch
+*.ipch
+
+# IDE & OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+Desktop.ini
+[Rr]elease/
+[Dd]ebug/
+
+# Untracked legacy local 2019 client-side prototype files (preserved on disk only)
+/MiniBase/
+/libs/
+/CS Fixes.sln
