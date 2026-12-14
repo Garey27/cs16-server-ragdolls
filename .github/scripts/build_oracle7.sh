@@ -22,6 +22,8 @@ source "$HOME/.cargo/env"
 rustc --version
 
 echo "=== Build 32-bit libdelirium_physics.so (hybrid standalone Euphoria) ==="
+export CC=gcc
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc
 export CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=gcc
 export CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-m32 -C link-arg=-static-libgcc"
 cargo build \
