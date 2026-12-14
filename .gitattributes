@@ -15,3 +15,6 @@
 *.PDF	 diff=astextplain
 *.rtf	 diff=astextplain
 *.RTF	 diff=astextplain
+
+# Keep shell scripts with LF line endings for Linux Docker containers
+*.sh text eol=lf

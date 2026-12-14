@@ -3,6 +3,7 @@
 #include "ragdoll_core/mdl_slicer.h"
 #include "ragdoll_core/physics_backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

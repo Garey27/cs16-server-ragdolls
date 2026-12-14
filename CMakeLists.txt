@@ -158,7 +158,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
             CLIENT_WEAPONS
             _vsnprintf=vsnprintf
         )
-        target_compile_options(cs16_ragdolls_mm PRIVATE -fPIC -fvisibility=hidden -fpermissive)
+        target_compile_options(cs16_ragdolls_mm PRIVATE -fPIC -fvisibility=hidden -fpermissive -Wno-write-strings)
         if(NOT APPLE)
             target_link_options(cs16_ragdolls_mm PRIVATE -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL)
         endif()
