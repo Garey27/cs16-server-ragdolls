@@ -218,6 +218,8 @@ struct BuiltSubmodel {
     struct MeshData {
         int32_t skinref = 0;
         int32_t numtris = 0;
+        int32_t numnorms = 0;
+        int32_t normStart = 0;
         std::vector<int16_t> tricmds;
     };
     std::vector<MeshData> meshes;
@@ -243,48 +245,53 @@ BuiltSubmodel BuildSubmodelFromTriangles(
         localTris.push_back(dummy);
     }
 
-    // Transform all corners into part-local space first
+    // Transform all corners into part-local space first and group by skinref so each mesh owns a
+    // strictly contiguous slice of the submodel's normal table (required by GoldSrc R_GLStudioDrawPoints
+    // and R_StudioDrawPoints, matching Valve studiomdl/write.c:429-518).
+    std::map<int32_t, std::vector<RawTri>> trisBySkin;
     for (auto& tri : localTris) {
         for (int k = 0; k < 3; ++k) {
             tri.c[k].pos = TransformPoint(worldToPart, tri.c[k].pos);
             tri.c[k].norm = Normalize(TransformVector(worldToPart, tri.c[k].norm));
         }
+        trisBySkin[tri.skinref].push_back(tri);
     }
 
-    // Weld vertices/normals, increasing epsilon if needed to stay strictly <= kMaxStudioVerts (2048)
+    // Weld vertices (submodel-wide) & normals (per-mesh), increasing epsilon if needed to stay <= 2048
     const float vertEpsilons[] = {0.002f, 0.02f, 0.08f, 0.25f, 0.6f, 1.5f};
     const float normEpsilons[] = {0.01f, 0.04f, 0.1f, 0.25f, 0.5f, 1.0f};
 
-    std::vector<Vec3> verts;
-    std::vector<Vec3> norms;
     struct IndexedTri {
         int16_t v[3];
         int16_t n[3];
         int16_t s[3];
         int16_t t[3];
-        int32_t skinref;
     };
-    std::vector<IndexedTri> indexedTris;
-    indexedTris.reserve(localTris.size());
+
+    std::vector<Vec3> verts;
+    std::vector<Vec3> norms;
+    std::vector<BuiltSubmodel::MeshData> builtMeshes;
 
     for (size_t pass = 0; pass < std::size(vertEpsilons); ++pass) {
+        const bool isLastPass = (pass + 1 == std::size(vertEpsilons));
         const float ve = vertEpsilons[pass];
         const float ne = normEpsilons[pass];
         verts.clear();
         norms.clear();
-        indexedTris.clear();
+        builtMeshes.clear();
 
         std::unordered_map<QuantKey3, int16_t, QuantKey3Hash> vmap;
-        std::unordered_map<QuantKey3, int16_t, QuantKey3Hash> nmap;
         vmap.reserve(localTris.size());
-        nmap.reserve(localTris.size());
 
-        auto addVert = [&](const Vec3& p) -> int16_t {
-            QuantKey3 key{
-                static_cast<int32_t>(std::lround(p.x / ve)),
-                static_cast<int32_t>(std::lround(p.y / ve)),
-                static_cast<int32_t>(std::lround(p.z / ve))
+        auto makeKey = [](const Vec3& p, float eps) -> QuantKey3 {
+            return {
+                static_cast<int32_t>(std::lround(p.x / eps)),
+                static_cast<int32_t>(std::lround(p.y / eps)),
+                static_cast<int32_t>(std::lround(p.z / eps))
             };
+        };
+
+        auto addVert = [&](const QuantKey3& key, const Vec3& p) -> int16_t {
             auto it = vmap.find(key);
             if (it != vmap.end()) return it->second;
             int16_t idx = static_cast<int16_t>(verts.size());
@@ -293,48 +300,117 @@ BuiltSubmodel BuildSubmodelFromTriangles(
             return idx;
         };
 
-        auto addNorm = [&](const Vec3& n) -> int16_t {
-            QuantKey3 key{
-                static_cast<int32_t>(std::lround(n.x / ne)),
-                static_cast<int32_t>(std::lround(n.y / ne)),
-                static_cast<int32_t>(std::lround(n.z / ne))
-            };
-            auto it = nmap.find(key);
-            if (it != nmap.end()) return it->second;
-            int16_t idx = static_cast<int16_t>(norms.size());
-            norms.push_back(n);
-            nmap.emplace(key, idx);
-            return idx;
-        };
-
         bool overflow = false;
-        for (const auto& tri : localTris) {
-            IndexedTri itri{};
-            itri.skinref = tri.skinref;
-            for (int k = 0; k < 3; ++k) {
-                itri.v[k] = addVert(tri.c[k].pos);
-                itri.n[k] = addNorm(tri.c[k].norm);
-                itri.s[k] = tri.c[k].s;
-                itri.t[k] = tri.c[k].t;
+        for (const auto& [skinref, skinTris] : trisBySkin) {
+            std::unordered_map<QuantKey3, int16_t, QuantKey3Hash> nmap;
+            nmap.reserve(skinTris.size());
+            const int32_t meshNormStart = static_cast<int32_t>(norms.size());
+
+            auto addNorm = [&](const QuantKey3& key, const Vec3& n) -> int16_t {
+                auto it = nmap.find(key);
+                if (it != nmap.end()) return it->second;
+                int16_t idx = static_cast<int16_t>(norms.size());
+                norms.push_back(n);
+                nmap.emplace(key, idx);
+                return idx;
+            };
+
+            std::vector<IndexedTri> mtris;
+            mtris.reserve(skinTris.size());
+
+            for (const auto& tri : skinTris) {
+                QuantKey3 vKeys[3];
+                QuantKey3 nKeys[3];
+                for (int k = 0; k < 3; ++k) {
+                    vKeys[k] = makeKey(tri.c[k].pos, ve);
+                    nKeys[k] = makeKey(tri.c[k].norm, ne);
+                }
+
+                if (isLastPass) {
+                    size_t newV = 0;
+                    size_t newN = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        if (vmap.find(vKeys[k]) == vmap.end()) {
+                            bool dupInTri = false;
+                            for (int j = 0; j < k; ++j) {
+                                if (vKeys[j] == vKeys[k]) { dupInTri = true; break; }
+                            }
+                            if (!dupInTri) ++newV;
+                        }
+                        if (nmap.find(nKeys[k]) == nmap.end()) {
+                            bool dupInTri = false;
+                            for (int j = 0; j < k; ++j) {
+                                if (nKeys[j] == nKeys[k]) { dupInTri = true; break; }
+                            }
+                            if (!dupInTri) ++newN;
+                        }
+                    }
+                    if (verts.size() + newV > static_cast<size_t>(kMaxStudioVerts) ||
+                        norms.size() + newN > static_cast<size_t>(kMaxStudioVerts)) {
+                        continue;
+                    }
+                }
+
+                IndexedTri itri{};
+                for (int k = 0; k < 3; ++k) {
+                    itri.v[k] = addVert(vKeys[k], tri.c[k].pos);
+                    itri.n[k] = addNorm(nKeys[k], tri.c[k].norm);
+                    itri.s[k] = tri.c[k].s;
+                    itri.t[k] = tri.c[k].t;
+                }
+                if (!isLastPass &&
+                    (verts.size() > static_cast<size_t>(kMaxStudioVerts) ||
+                     norms.size() > static_cast<size_t>(kMaxStudioVerts))) {
+                    overflow = true;
+                    break;
+                }
+                mtris.push_back(itri);
             }
-            if (verts.size() > static_cast<size_t>(kMaxStudioVerts) ||
-                norms.size() > static_cast<size_t>(kMaxStudioVerts)) {
-                overflow = true;
+
+            if (overflow) {
                 break;
             }
-            indexedTris.push_back(itri);
+            if (mtris.empty()) {
+                continue;
+            }
+
+            BuiltSubmodel::MeshData md;
+            md.skinref = skinref;
+            md.numtris = static_cast<int32_t>(mtris.size());
+            md.normStart = meshNormStart;
+            md.numnorms = static_cast<int32_t>(norms.size()) - meshNormStart;
+            md.tricmds.reserve(mtris.size() * 13 + 1);
+            for (const auto& t : mtris) {
+                // Emit as 3-vertex GL_TRIANGLE_STRIP (+3)
+                md.tricmds.push_back(3);
+                for (int k = 0; k < 3; ++k) {
+                    md.tricmds.push_back(t.v[k]);
+                    md.tricmds.push_back(t.n[k]);
+                    md.tricmds.push_back(t.s[k]);
+                    md.tricmds.push_back(t.t[k]);
+                }
+            }
+            md.tricmds.push_back(0); // terminator
+            builtMeshes.push_back(std::move(md));
         }
+
         if (!overflow) {
             break;
         }
     }
 
-    // Final hard clamp if a degenerate huge model still exceeded 2048
-    if (verts.size() > static_cast<size_t>(kMaxStudioVerts)) {
-        verts.resize(kMaxStudioVerts);
-    }
-    if (norms.size() > static_cast<size_t>(kMaxStudioVerts)) {
-        norms.resize(kMaxStudioVerts);
+    // Safety fallback if every triangle was skipped (should never happen since first tri uses <=3 verts/norms)
+    if (builtMeshes.empty() || verts.empty() || norms.empty()) {
+        verts = {{0.0f, 0.0f, 0.0f}, {0.1f, 0.0f, 0.0f}, {0.0f, 0.1f, 0.0f}};
+        norms = {{0.0f, 0.0f, 1.0f}};
+        BuiltSubmodel::MeshData md;
+        md.skinref = 0;
+        md.numtris = 1;
+        md.normStart = 0;
+        md.numnorms = 1;
+        md.tricmds = {3, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0};
+        builtMeshes.clear();
+        builtMeshes.push_back(std::move(md));
     }
 
     float maxRadiusSq = 1.0f;
@@ -344,34 +420,7 @@ BuiltSubmodel BuildSubmodelFromTriangles(
     out.boundingRadius = std::sqrt(maxRadiusSq);
     out.verts = std::move(verts);
     out.norms = std::move(norms);
-
-    // Group triangles by skinref into mstudiomesh_t entries
-    std::map<int32_t, std::vector<IndexedTri>> bySkin;
-    for (const auto& t : indexedTris) {
-        if (t.v[0] < kMaxStudioVerts && t.v[1] < kMaxStudioVerts && t.v[2] < kMaxStudioVerts &&
-            t.n[0] < kMaxStudioVerts && t.n[1] < kMaxStudioVerts && t.n[2] < kMaxStudioVerts) {
-            bySkin[t.skinref].push_back(t);
-        }
-    }
-
-    for (auto& [skinref, mtris] : bySkin) {
-        BuiltSubmodel::MeshData md;
-        md.skinref = skinref;
-        md.numtris = static_cast<int32_t>(mtris.size());
-        md.tricmds.reserve(mtris.size() * 13 + 1);
-        for (const auto& t : mtris) {
-            // Emit as 3-vertex GL_TRIANGLE_STRIP (+3)
-            md.tricmds.push_back(3);
-            for (int k = 0; k < 3; ++k) {
-                md.tricmds.push_back(t.v[k]);
-                md.tricmds.push_back(t.n[k]);
-                md.tricmds.push_back(t.s[k]);
-                md.tricmds.push_back(t.t[k]);
-            }
-        }
-        md.tricmds.push_back(0); // terminator
-        out.meshes.push_back(std::move(md));
-    }
+    out.meshes = std::move(builtMeshes);
 
     return out;
 }
@@ -700,7 +749,7 @@ MdlSliceResult MdlSlicer::SliceFromMemory(
         const unsigned char uch = static_cast<unsigned char>(ch);
         if (!std::isalnum(uch) && ch != '_' && ch != '-') ch = '_';
     }
-    std::snprintf(fnameBuf, sizeof(fnameBuf), "%s_v2_%08x.mdl", cleanSkin.c_str(), crc);
+    std::snprintf(fnameBuf, sizeof(fnameBuf), "%s_v3_%08x.mdl", cleanSkin.c_str(), crc);
     result.suggestedFilename = fnameBuf;
 
     // 1. Evaluate neutral SMD bind T-pose (sequence = -1 -> raw StudioBone::value[0..5], anim = nullptr)
@@ -1234,18 +1283,8 @@ MdlSliceResult MdlSlicer::SliceFromMemory(
         }
     }
 
-    // 7. Build the 11 submodels
-    std::array<BuiltSubmodel, kRagdollPartCount> submodels;
-    for (int32_t p = 0; p < kRagdollPartCount; ++p) {
-        const Mat3x4 worldToPart = InverseRigid(result.meta.parts[p].refPartWorld);
-        submodels[p] = BuildSubmodelFromTriangles(GetRagdollPartName(p), partTris[p], worldToPart);
-        result.meta.parts[p].vertexCount = static_cast<int32_t>(submodels[p].verts.size());
-        int32_t totalTris = 0;
-        for (const auto& m : submodels[p].meshes) totalTris += m.numtris;
-        result.meta.parts[p].triangleCount = totalTris;
-    }
-
-    // 8. Resolve textures (from main MDL or external *T.mdl)
+    // 7. Resolve textures (from main MDL or external *T.mdl) BEFORE building submodels so skinref
+    //    clamping happens prior to per-skinref mesh/normal partitioning.
     const uint8_t* texBase = srcData;
     size_t texBaseSize = srcSize;
     const StudioHdr* texHdr = hdr;
@@ -1314,13 +1353,20 @@ MdlSliceResult MdlSlicer::SliceFromMemory(
         skinTable = {0};
     }
 
-    // Clamp every mesh's skinref into valid range
-    for (auto& sm : submodels) {
-        for (auto& m : sm.meshes) {
-            if (m.skinref < 0 || m.skinref >= numSkinRef) {
-                m.skinref = 0;
+    // 8. Clamp every triangle's skinref into valid range and build the 11 submodels
+    std::array<BuiltSubmodel, kRagdollPartCount> submodels;
+    for (int32_t p = 0; p < kRagdollPartCount; ++p) {
+        for (auto& tri : partTris[p]) {
+            if (tri.skinref < 0 || tri.skinref >= numSkinRef) {
+                tri.skinref = 0;
             }
         }
+        const Mat3x4 worldToPart = InverseRigid(result.meta.parts[p].refPartWorld);
+        submodels[p] = BuildSubmodelFromTriangles(GetRagdollPartName(p), partTris[p], worldToPart);
+        result.meta.parts[p].vertexCount = static_cast<int32_t>(submodels[p].verts.size());
+        int32_t totalTris = 0;
+        for (const auto& m : submodels[p].meshes) totalTris += m.numtris;
+        result.meta.parts[p].triangleCount = totalTris;
     }
 
     // 9. Serialize valid MDL v10 binary strictly respecting Mod_LoadStudioModel invariants:
@@ -1433,8 +1479,8 @@ MdlSliceResult MdlSlicer::SliceFromMemory(
         for (size_t mi = 0; mi < sm.meshes.size(); ++mi) {
             meshHeaders[mi].numtris = sm.meshes[mi].numtris;
             meshHeaders[mi].skinref = sm.meshes[mi].skinref;
-            meshHeaders[mi].numnorms = mh.numnorms;
-            meshHeaders[mi].normindex = mh.normindex;
+            meshHeaders[mi].numnorms = sm.meshes[mi].numnorms;
+            meshHeaders[mi].normindex = 0; // Matches studiomdl write.c; engine iterates contiguously from mh.normindex
             meshHeaders[mi].triindex = AppendArray(out, sm.meshes[mi].tricmds.data(), sm.meshes[mi].tricmds.size());
         }
 
@@ -1545,15 +1591,82 @@ bool MdlSlicer::ValidateGeneratedMdl(const uint8_t* data, size_t size, std::stri
 
     const auto* models = reinterpret_cast<const StudioModel*>(data + bp->modelindex);
     for (int32_t i = 0; i < bp->nummodels; ++i) {
-        if (models[i].numverts <= 0 || models[i].numverts > kMaxStudioVerts) {
+        const auto& m = models[i];
+        if (m.numverts <= 0 || m.numverts > kMaxStudioVerts) {
             return fail("Submodel numverts out of range [1..2048]");
         }
-        if (models[i].numnorms <= 0 || models[i].numnorms > kMaxStudioVerts) {
+        if (m.numnorms <= 0 || m.numnorms > kMaxStudioVerts) {
             return fail("Submodel numnorms out of range [1..2048]");
         }
-        if (models[i].nummesh <= 0) return fail("Submodel has 0 meshes");
-        if (models[i].vertindex >= limit || models[i].normindex >= limit || models[i].meshindex >= limit) {
+        if (m.nummesh <= 0) return fail("Submodel has 0 meshes");
+        if (m.vertinfoindex <= 0 || m.vertinfoindex + m.numverts > limit ||
+            m.norminfoindex <= 0 || m.norminfoindex + m.numnorms > limit ||
+            m.vertindex <= 0 || m.vertindex + m.numverts * static_cast<int32_t>(sizeof(Vec3)) > limit ||
+            m.normindex <= 0 || m.normindex + m.numnorms * static_cast<int32_t>(sizeof(Vec3)) > limit ||
+            m.meshindex <= 0 || m.meshindex + m.nummesh * static_cast<int32_t>(sizeof(StudioMesh)) > limit) {
             return fail("Submodel geometry placed at/after texturedataindex");
+        }
+
+        const uint8_t* vBones = data + m.vertinfoindex;
+        for (int32_t v = 0; v < m.numverts; ++v) {
+            if (vBones[v] >= hdr->numbones) {
+                return fail("Submodel vertinfo bone index out of range");
+            }
+        }
+        const uint8_t* nBones = data + m.norminfoindex;
+        for (int32_t n = 0; n < m.numnorms; ++n) {
+            if (nBones[n] >= hdr->numbones) {
+                return fail("Submodel norminfo bone index out of range");
+            }
+        }
+
+        const auto* meshes = reinterpret_cast<const StudioMesh*>(data + m.meshindex);
+        int32_t runningNorms = 0;
+        for (int32_t j = 0; j < m.nummesh; ++j) {
+            const auto& mesh = meshes[j];
+            if (mesh.numtris <= 0) return fail("Mesh has <= 0 triangles");
+            if (mesh.numnorms <= 0) return fail("Mesh has <= 0 normals");
+            if (mesh.skinref < 0 || mesh.skinref >= hdr->numskinref) {
+                return fail("Mesh skinref out of range");
+            }
+            if (mesh.triindex <= 0 || mesh.triindex >= limit) {
+                return fail("Mesh triindex out of range");
+            }
+
+            const int32_t meshNormStart = runningNorms;
+            const int32_t meshNormEnd = runningNorms + mesh.numnorms;
+            runningNorms = meshNormEnd;
+
+            const auto* ptricmds = reinterpret_cast<const int16_t*>(data + mesh.triindex);
+            const auto* endPtr = reinterpret_cast<const int16_t*>(data + limit);
+            bool sawTerminator = false;
+            while (ptricmds < endPtr) {
+                const int16_t cmd = *ptricmds++;
+                if (cmd == 0) {
+                    sawTerminator = true;
+                    break;
+                }
+                const int32_t count = (cmd < 0) ? -cmd : cmd;
+                if (ptricmds + count * 4 > endPtr) {
+                    return fail("Mesh tricmds overflow texturedataindex");
+                }
+                for (int32_t k = 0; k < count; ++k, ptricmds += 4) {
+                    const int16_t vi = ptricmds[0];
+                    const int16_t ni = ptricmds[1];
+                    if (vi < 0 || vi >= m.numverts) {
+                        return fail("Mesh tricmd vertex index out of range");
+                    }
+                    if (ni < meshNormStart || ni >= meshNormEnd) {
+                        return fail("Mesh tricmd normal index outside mesh contiguous normal partition");
+                    }
+                }
+            }
+            if (!sawTerminator) {
+                return fail("Mesh tricmds missing 0 terminator");
+            }
+        }
+        if (runningNorms != m.numnorms) {
+            return fail("Sum of mesh numnorms does not equal submodel numnorms");
         }
     }
 

@@ -2,6 +2,7 @@
 #include "ragdoll_core/math_utils.h"
 #include "ragdoll_core/mdl_slicer.h"
 #include "ragdoll_core/physics_backend.h"
+#include "ragdoll_core/studio_format.h"
 
 #include <algorithm>
 #include <cmath>
@@ -115,7 +116,7 @@ bool TestRealMdlSlicing(ragdoll::MdlSliceResult& outLeetRes) {
             std::fprintf(stderr, "    validate error: %s\n", valErr.c_str());
         }
         Check(valid, "ValidateGeneratedMdl passed Mod_LoadStudioModel invariants");
-        Check(res.suggestedFilename.find("_v2_") != std::string::npos, "Sliced filename bumped to _v2_ cache tag");
+        Check(res.suggestedFilename.find("_v3_") != std::string::npos, "Sliced filename bumped to _v3_ cache tag");
 
         // Verify Valve/CS smooth helper bones ("-- L Knee", "-- R Elbow", "-- R Butt", "-- Neck smooth")
         // inherit their true parent bone's partId instead of tearing away into child parts
@@ -966,6 +967,254 @@ void TestBeamVisualAlignmentAndGroundAgony(const ragdoll::MdlSliceResult& leet) 
           "Stomach and Chest kills cleanly finish relaxed and lying on the floor by t=3.83s");
 }
 
+void TestMultiMeshChromeAndMassSpawn(
+    const ragdoll::MdlSliceResult& leet,
+    const ragdoll::BspCollisionMesh& worldMesh,
+    const ragdoll::Vec3& spawnOrigin) {
+    std::printf("\n[Test 8] Multi-Mesh Chrome Renderer Simulation & 32-Corpse Mass Burst...\n");
+
+    constexpr int32_t kStudioNfChrome = 0x0002;
+    const std::vector<std::string> skinNames = {
+        "leet", "gign", "vip", "gsg9", "guerilla", "arctic", "sas", "terror", "urban", "spetsnaz", "militia"
+    };
+
+    std::vector<ragdoll::MdlSliceResult> slicedSkins;
+    int skinsTested = 0;
+    int multiMeshSubmodels = 0;
+    int chromeMeshesVerified = 0;
+    bool leetHeadChromeOk = false;
+    bool gsg9HeadChromeOk = false;
+    bool sasHeadChromeOk = false;
+    bool vipMultiMeshOk = false;
+
+    auto verifyMdlAsGoldSrcRenderer = [&](const std::string& label, const std::string& skinName, const ragdoll::MdlSliceResult& res) {
+        Check(res.ok, "SliceFromFile succeeded in Test 8");
+        if (!res.ok) return;
+        std::string valErr;
+        const bool valid = ragdoll::MdlSlicer::ValidateGeneratedMdl(
+            res.outputMdlBytes.data(), res.outputMdlBytes.size(), &valErr);
+        if (!valid) {
+            std::fprintf(stderr, "  [FAIL] ValidateGeneratedMdl(%s): %s\n", label.c_str(), valErr.c_str());
+        }
+        Check(valid, "ValidateGeneratedMdl passed for sliced player MDL");
+        if (!valid) return;
+
+        const uint8_t* bytes = res.outputMdlBytes.data();
+        const auto* hdr = reinterpret_cast<const ragdoll::StudioHdr*>(bytes);
+        const auto* texs = reinterpret_cast<const ragdoll::StudioTexture*>(bytes + hdr->textureindex);
+        const auto* skinRefTable = reinterpret_cast<const int16_t*>(bytes + hdr->skinindex);
+        const auto* bp = reinterpret_cast<const ragdoll::StudioBodyPart*>(bytes + hdr->bodypartindex);
+        const auto* models = reinterpret_cast<const ragdoll::StudioModel*>(bytes + bp->modelindex);
+
+        for (int32_t subIdx = 0; subIdx < bp->nummodels; ++subIdx) {
+            const auto& m = models[subIdx];
+            const auto* meshes = reinterpret_cast<const ragdoll::StudioMesh*>(bytes + m.meshindex);
+            const uint8_t* normBonesBase = bytes + m.norminfoindex;
+            const auto* normsBase = reinterpret_cast<const ragdoll::Vec3*>(bytes + m.normindex);
+
+            if (m.nummesh >= 2) {
+                multiMeshSubmodels++;
+                if (skinName == "vip") vipMultiMeshOk = true;
+            }
+
+            // Simulate exact hw.dll!R_GLStudioDrawPoints (r_studio.cpp:5633-5786) & sw.dll (r_studio.cpp:3803-3812)
+            // sequential pointer walk across pmesh[0..nummesh-1]
+            std::vector<int32_t> litFlags(static_cast<size_t>(m.numnorms), -1);
+            const uint8_t* pnormbone = normBonesBase;
+            const ragdoll::Vec3* pstudionorms = normsBase;
+            int32_t lvIndex = 0;
+
+            bool submodelChromeMesh1 = false;
+            for (int32_t j = 0; j < m.nummesh; ++j) {
+                const int32_t texIdx = skinRefTable[meshes[j].skinref];
+                Check(texIdx >= 0 && texIdx < hdr->numtextures, "skinref maps to valid texture index");
+                const int32_t flags = (texIdx >= 0 && texIdx < hdr->numtextures) ? texs[texIdx].flags : 0;
+                const bool isChrome = (flags & kStudioNfChrome) != 0;
+                if (isChrome) {
+                    chromeMeshesVerified++;
+                    if (subIdx == ragdoll::kPartHead && j >= 1) {
+                        submodelChromeMesh1 = true;
+                    }
+                }
+
+                for (int32_t k = 0; k < meshes[j].numnorms; ++k) {
+                    Check(lvIndex < m.numnorms && lvIndex < ragdoll::kMaxStudioVerts,
+                          "R_GLStudioDrawPoints normal cursor never exceeds submodel->numnorms");
+                    Check(pnormbone < normBonesBase + m.numnorms,
+                          "R_GLStudioDrawPoints pnormbone never reads past norminfo into vertindex");
+                    if (pnormbone < normBonesBase + m.numnorms) {
+                        const uint8_t bone = *pnormbone;
+                        Check(bone == 0 && bone < ragdoll::kMaxStudioBones,
+                              "R_StudioChrome/R_StudioLighting bone index is always 0 (< 128, never corrupts r_chromeright[128]/pstudiohdr)");
+                    }
+                    if (lvIndex < m.numnorms) {
+                        litFlags[static_cast<size_t>(lvIndex)] = flags;
+                    }
+                    ++pnormbone;
+                    ++pstudionorms;
+                    ++lvIndex;
+                }
+            }
+
+            Check(lvIndex == m.numnorms &&
+                  pnormbone == normBonesBase + m.numnorms &&
+                  pstudionorms == normsBase + m.numnorms,
+                  "R_GLStudioDrawPoints normal pointers advance by exact submodel->numnorms");
+
+            // Verify every tricmd in every mesh indexes a normal computed with that mesh's exact texture flags
+            for (int32_t j = 0; j < m.nummesh; ++j) {
+                const int32_t texIdx = skinRefTable[meshes[j].skinref];
+                const int32_t expectedFlags = (texIdx >= 0 && texIdx < hdr->numtextures) ? texs[texIdx].flags : 0;
+                const auto* ptricmds = reinterpret_cast<const int16_t*>(bytes + meshes[j].triindex);
+                while (int16_t cmd = *ptricmds++) {
+                    const int32_t count = (cmd < 0) ? -cmd : cmd;
+                    for (int32_t k = 0; k < count; ++k, ptricmds += 4) {
+                        const int16_t ni = ptricmds[1];
+                        Check(ni >= 0 && ni < m.numnorms && litFlags[static_cast<size_t>(ni)] == expectedFlags,
+                              "Mesh tricmd normal index matches its own mesh texture/chrome flags");
+                    }
+                }
+            }
+
+            if (submodelChromeMesh1) {
+                if (skinName == "leet") leetHeadChromeOk = true;
+                else if (skinName == "gsg9") gsg9HeadChromeOk = true;
+                else if (skinName == "sas") sasHeadChromeOk = true;
+            }
+        }
+    };
+
+    for (const auto& skin : skinNames) {
+        for (const char* baseDir : {"Z:/steam/steamapps/common/Half-Life/cstrike/models/player",
+                                    "Z:/steam/steamapps/common/Half-Life/cstrike_hd/models/player"}) {
+            const std::string p = std::string(baseDir) + "/" + skin + "/" + skin + ".mdl";
+            if (!std::filesystem::exists(p)) continue;
+            auto res = ragdoll::MdlSlicer::SliceFromFile(p, skin);
+            verifyMdlAsGoldSrcRenderer(p, skin, res);
+            skinsTested++;
+            if (std::string(baseDir).find("cstrike_hd") == std::string::npos && res.ok) {
+                slicedSkins.push_back(std::move(res));
+            }
+        }
+    }
+
+    if (slicedSkins.empty()) {
+        // Fallback for CI runners without Steam Half-Life installed: still verify leetRes passed in
+        verifyMdlAsGoldSrcRenderer("leet_fallback", "leet", leet);
+    }
+
+    std::printf("  8a Renderer simulation: skinsTested=%d multiMeshSubmodels=%d chromeMeshes=%d (leet=%d gsg9=%d sas=%d vip=%d)\n",
+        skinsTested, multiMeshSubmodels, chromeMeshesVerified,
+        leetHeadChromeOk ? 1 : 0, gsg9HeadChromeOk ? 1 : 0, sasHeadChromeOk ? 1 : 0, vipMultiMeshOk ? 1 : 0);
+
+    if (skinsTested > 0) {
+        Check(multiMeshSubmodels >= 4, "Verified >= 4 multi-mesh submodels across CS 1.6 player models");
+        Check(leetHeadChromeOk && gsg9HeadChromeOk && sasHeadChromeOk,
+              "Verified STUDIO_NF_CHROME head Mesh 1 on leet, gsg9, and sas with 0 OOB pnormbone reads");
+        Check(vipMultiMeshOk, "Verified multi-mesh vip torso/head normal partitioning");
+    }
+
+    // 8b. Simultaneous 32-corpse mass-death burst in both Delirium & Bullet (maxActive=8 and maxActive=20)
+    const uint8_t ctrl[4] = {127, 127, 127, 127};
+    const uint8_t blend[2] = {127, 127};
+
+    auto runMassBurst = [&](ragdoll::PhysicsMode mode, int32_t maxActive) {
+        ragdoll::RagdollManager mgr;
+        if (mode == ragdoll::PhysicsMode::Delirium) {
+            ragdoll::DeliriumConfig cfg;
+            cfg.libraryPath = GetTestDeliriumLibPath();
+            if (!mgr.InitDelirium(cfg)) {
+                Check(false, "Delirium initialized for 32-corpse mass burst");
+                return;
+            }
+        }
+        mgr.SetRequestedMode(mode);
+        mgr.SetMaxActiveRagdolls(maxActive);
+        mgr.SetWorldMesh(worldMesh);
+
+        std::vector<const ragdoll::SlicedModelMeta*> metas;
+        if (!slicedSkins.empty()) {
+            for (const auto& s : slicedSkins) metas.push_back(&s.meta);
+        } else {
+            metas.push_back(&leet.meta);
+        }
+
+        std::vector<int32_t> skelIds;
+        for (const auto* m : metas) {
+            skelIds.push_back(mgr.RegisterSkeleton(*m));
+        }
+
+        std::vector<int32_t> liveHandles;
+        int32_t evictedCount = 0;
+        for (int i = 0; i < 32; ++i) {
+            const size_t sIdx = static_cast<size_t>(i) % metas.size();
+            const ragdoll::Vec3 pos{
+                spawnOrigin.x + static_cast<float>((i % 8) - 4) * 42.0f,
+                spawnOrigin.y + static_cast<float>((i / 8) - 2) * 42.0f,
+                spawnOrigin.z
+            };
+            std::vector<ragdoll::Mat3x4> bones;
+            Check(ragdoll::MdlSlicer::EvaluatePose(
+                metas[sIdx]->sourceMdlBytes.data(), metas[sIdx]->sourceMdlBytes.size(),
+                pos, {0.0f, static_cast<float>(i * 37 % 360), 0.0f}, -1, 0.0f, ctrl, blend, bones),
+                "EvaluatePose succeeded in 32-corpse burst");
+
+            ragdoll::RagdollHitInfo hit{};
+            hit.hitPos = pos + ragdoll::Vec3{0.0f, 0.0f, 18.0f};
+            hit.shotDir = {1.0f, 0.0f, 0.0f};
+            hit.hitgroup = (i % 4 == 0) ? 1 : 2;
+            hit.weaponId = (i % 5 == 0) ? ragdoll::kWpnHeGrenade : ragdoll::kWpnAk47;
+            hit.isExplosion = (i % 5 == 0);
+            hit.isHeadshot = (hit.hitgroup == 1);
+            hit.damage = hit.isExplosion ? 85.0f : 45.0f;
+            hit.impulseScale = 1.0f;
+            hit.euphoriaStaggerSec = 1.4f;
+
+            int32_t evicted = -1;
+            const int32_t h = mgr.SpawnRagdoll(skelIds[sIdx], bones, bones, 1.0f / 60.0f, hit, &evicted);
+            Check(h > 0, "SpawnRagdoll succeeded in 32-corpse burst");
+            if (evicted > 0) {
+                evictedCount++;
+                liveHandles.erase(std::remove(liveHandles.begin(), liveHandles.end(), evicted), liveHandles.end());
+            }
+            if (h > 0) liveHandles.push_back(h);
+        }
+
+        Check(evictedCount == 32 - maxActive, "Exact expected eviction count in 32-corpse burst");
+        Check(static_cast<int32_t>(liveHandles.size()) == maxActive, "Live ragdoll count matches maxActive after burst");
+
+        bool allFinite = true;
+        for (int step = 0; step < 120; ++step) {
+            mgr.Step(1.0f / 60.0f);
+            if (step == 0 || step == 30 || step == 119) {
+                for (int32_t h : liveHandles) {
+                    ragdoll::RagdollPoseSnapshot snap{};
+                    if (!mgr.GetRagdollPose(h, snap) || !snap.valid) {
+                        allFinite = false;
+                        break;
+                    }
+                    for (int32_t p = 0; p < ragdoll::kRagdollPartCount; ++p) {
+                        const auto& pp = snap.parts[p];
+                        if (!std::isfinite(pp.origin.x) || !std::isfinite(pp.origin.y) || !std::isfinite(pp.origin.z) ||
+                            !std::isfinite(pp.studioAngles.x) || !std::isfinite(pp.studioAngles.y) || !std::isfinite(pp.studioAngles.z)) {
+                            allFinite = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("  8b Mass burst (mode=%d, maxActive=%d): spawned=32 evicted=%d live=%zu allFinite=%d\n",
+            static_cast<int>(mode), maxActive, evictedCount, liveHandles.size(), allFinite ? 1 : 0);
+        Check(allFinite, "All surviving ragdolls stayed 100% finite through 2.0s after 32-corpse simultaneous burst");
+    };
+
+    runMassBurst(ragdoll::PhysicsMode::Bullet, 8);
+    runMassBurst(ragdoll::PhysicsMode::Bullet, 20);
+    runMassBurst(ragdoll::PhysicsMode::Delirium, 8);
+    runMassBurst(ragdoll::PhysicsMode::Delirium, 20);
+}
+
 } // namespace
 
 int main() {
@@ -980,6 +1229,7 @@ int main() {
         TestHitboxAndWeaponReactions(leetRes);
         TestExplosionPhysics(leetRes);
         TestBeamVisualAlignmentAndGroundAgony(leetRes);
+        TestMultiMeshChromeAndMassSpawn(leetRes, worldMesh, spawnOrigin);
     }
 
     if (g_failures == 0) {

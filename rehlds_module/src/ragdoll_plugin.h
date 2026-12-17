@@ -149,8 +149,13 @@ private:
     std::array<LastHitRecord, 33> lastHits_{};
     std::array<PendingDeathPose, 33> pendingDeaths_{};
 
+    struct PooledLimbEdict {
+        edict_t* ed = nullptr;
+        float readyTime = 0.0f;
+    };
+
     std::vector<ActiveCorpse> corpses_;
-    std::vector<edict_t*> freeLimbPool_;
+    std::deque<PooledLimbEdict> freeLimbPool_;
     std::unordered_set<edict_t*> activeLimbSet_;
 };
 

@@ -576,7 +576,11 @@ void RagdollServerPlugin::SyncCvarSettings() {
         else manager_.SetRequestedMode(ragdoll::PhysicsMode::Delirium);
     }
     if (g_pMax) {
-        manager_.SetMaxActiveRagdolls(static_cast<int32_t>(g_pMax->value));
+        const int32_t maxCount = std::clamp(static_cast<int32_t>(g_pMax->value), 1, 20);
+        while (static_cast<int32_t>(corpses_.size()) > maxCount) {
+            DestroyCorpseByHandle(corpses_.front().handle);
+        }
+        manager_.SetMaxActiveRagdolls(maxCount);
     }
 }
 
@@ -843,16 +847,33 @@ void RagdollServerPlugin::HandlePlayerKilledPost(CBasePlayer* victim, entvars_t*
 }
 
 edict_t* RagdollServerPlugin::AcquireLimbEdict() {
+    const float now = gpGlobals ? gpGlobals->time : 0.0f;
     while (!freeLimbPool_.empty()) {
-        edict_t* ed = freeLimbPool_.back();
-        freeLimbPool_.pop_back();
-        if (ed && !ed->free) {
-            return ed;
+        edict_t* frontEd = freeLimbPool_.front().ed;
+        if (!frontEd || frontEd->free) {
+            freeLimbPool_.pop_front();
+            continue;
         }
+        const bool nearEdictCeiling = gpGlobals && g_engfuncs.pfnNumberOfEntities &&
+            (g_engfuncs.pfnNumberOfEntities() >= gpGlobals->maxEntities - 64);
+        if (freeLimbPool_.front().readyTime <= now || nearEdictCeiling) {
+            freeLimbPool_.pop_front();
+            return frontEd;
+        }
+        break;
     }
 
     edict_t* ed = g_engfuncs.pfnCreateNamedEntity(g_engfuncs.pfnAllocString("info_target"));
-    if (!ed || ed->free) return nullptr;
+    if (!ed || ed->free) {
+        while (!freeLimbPool_.empty()) {
+            edict_t* fallbackEd = freeLimbPool_.front().ed;
+            freeLimbPool_.pop_front();
+            if (fallbackEd && !fallbackEd->free) {
+                return fallbackEd;
+            }
+        }
+        return nullptr;
+    }
 
     ed->v.classname = g_engfuncs.pfnAllocString("ragdoll_limb");
     ed->v.solid = SOLID_NOT;
@@ -870,7 +891,8 @@ void RagdollServerPlugin::ReleaseLimbEdict(edict_t* ed) {
         ed->v.movetype = MOVETYPE_NONE;
         ed->v.rendermode = kRenderNormal;
         ed->v.renderamt = 255.0f;
-        freeLimbPool_.push_back(ed);
+        const float readyAt = (gpGlobals ? gpGlobals->time : 0.0f) + 0.25f;
+        freeLimbPool_.push_back({ed, readyAt});
     }
 }
 
@@ -1157,7 +1179,9 @@ int RagdollServerPlugin::OnAddToFullPackPost(
         // Server keeps pev->movetype = MOVETYPE_NONE (0 SV_Physics CPU cost),
         // while client receives MOVETYPE_NOCLIP -> unlocks smooth CL_InterpolateModel (ex_interp)
         // AND auto-timestamps animtime = msg_time on the client!
-        state->movetype = MOVETYPE_NOCLIP;
+        // On spawn/reuse ticks while EF_NOINTERP is active, keep MOVETYPE_NONE on the wire so
+        // cl_ents.cpp:1083 takes the nointerp path instead of running CL_InterpolateModel before line 1116.
+        state->movetype = (ent->v.effects & EF_NOINTERP) ? MOVETYPE_NONE : MOVETYPE_NOCLIP;
     }
     return 0;
 }
